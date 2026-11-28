@@ -278,4 +278,89 @@ static inline void zng_tr_emit_end_block(deflate_state *s, const ct_data *ltree,
         zng_tr_emit_align(s);
 }
 
+/* One 64-bit little-endian load at sx spans the next two symbols' dist fields
+ * (bits 0..15, 24..39) and literals (bits 16..23, 40..47). The second symbol's dist
+ * field alone separates a one-literal run from a two-literal one. */
+#define LIT3_DIST1_MASK 0x000000FFFF000000ULL
+
+/* ===========================================================================
+ * Send the block data compressed using the given Huffman trees
+ */
+Z_FORCEINLINE static void compress_block_impl(deflate_state *s, const ct_data *ltree, const ct_data *dtree) {
+    /* ltree: literal tree */
+    /* dtree: distance tree */
+    unsigned dist;      /* distance of matched string */
+    int lc;             /* match length or unmatched char (if dist == 0) */
+    unsigned sx = 0;    /* running index in symbol buffers */
+
+    /* Local pointers to avoid indirection */
+    const unsigned int sym_next = s->sym_next;
+    unsigned char *sym_buf = s->sym_buf;
+    unsigned char * const pending_buf = s->pending_buf;
+
+    /* Keep the bit writer state in registers across the entire loop */
+    uint64_t bi_buf = s->bi_buf;
+    uint32_t bi_valid = s->bi_valid;
+    uint32_t pending = s->pending;
+
+    if (sym_next != 0) {
+        do {
+            send_bits_flush(pending_buf, bi_buf, bi_valid, pending);
+#if OPTIMAL_CMP >= 32
+            uint32_t dist_lc = Z_U32_FROM_LE(zng_memread_4(&sym_buf[sx]));
+            dist = dist_lc & 0xffff;
+            lc = (dist_lc >> 16) & 0xff;
+#else
+            dist = sym_buf[sx] + ((unsigned)sym_buf[sx + 1] << 8);
+            lc = sym_buf[sx + 2];
+#endif
+            sx += 3;
+            if (dist == 0) {
+                uint64_t bits = 0;
+                uint32_t nbits = 0;
+
+                send_code_merge(s, lc, ltree, bits, nbits);
+#if OPTIMAL_CMP >= 64
+                /* Accumulate up to 2 more consecutive literals into the same merge. Their
+                 * codes are at most 15 bits each, so all three fit alongside the at most
+                 * 7 bits the flush above leaves behind. */
+                if (sx + 8 <= sym_next) {
+                    uint64_t next_syms = Z_U64_FROM_LE(zng_memread_8(&sym_buf[sx]));
+
+                    /* A dist field is zero exactly when that symbol is a literal */
+                    if ((uint16_t)next_syms == 0) {
+                        send_code_merge(s, (unsigned)((next_syms >> 16) & 0xff), ltree, bits, nbits);
+                        sx += 3;
+
+                        if ((next_syms & LIT3_DIST1_MASK) == 0) {
+                            send_code_merge(s, (unsigned)((next_syms >> 40) & 0xff), ltree, bits, nbits);
+                            sx += 3;
+                        }
+                    }
+                }
+#endif
+                /* The codes were traced and counted as they accumulated */
+                Assert(bi_valid + nbits <= 64, "bit buffer overflow");
+                bi_buf |= bits << bi_valid;
+                bi_valid += nbits;
+            } else {
+                uint32_t match_bits_len;
+                uint64_t match_bits = zng_assemble_dist(ltree, dtree, lc, dist, &match_bits_len);
+
+                send_bits_merge(s, match_bits, match_bits_len, bi_buf, bi_valid);
+            } /* literal or match pair ? */
+
+            /* Check for no overlay of pending_buf on needed symbols */
+            Assert(pending < s->lit_bufsize + sx, "pending_buf overflow");
+        } while (sx < sym_next);
+    }
+
+    s->pending = pending;
+    zng_emit_end_block(s, ltree, 0, &bi_buf, &bi_valid);
+
+    /* Write back to state */
+    s->bi_buf = bi_buf;
+    s->bi_valid = bi_valid;
+}
+
 #endif
